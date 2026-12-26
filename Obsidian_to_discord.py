@@ -1,6 +1,6 @@
 import os
 import re
-from datetime import datetime
+import time
 from pathlib import Path
 import requests
 from dotenv import load_dotenv
@@ -18,6 +18,7 @@ IGNORE_HEADINGS = [
     "明日やること",
     "リンク群",
 ]
+
 
 def remove_emojis(text: str) -> str:
     """テキスト内のUnicode絵文字と異体字セレクタを除去する"""
@@ -39,6 +40,7 @@ def remove_emojis(text: str) -> str:
         flags=re.UNICODE,
     )
     return emoji_pattern.sub("", text)
+
 
 def extract_valid_sections(raw_text: str, ignore_list: list[str]) -> str:
     """# （H1）ごとに分割し、絵文字除去・無視リスト・空欄除外を行う"""
@@ -71,8 +73,9 @@ def extract_valid_sections(raw_text: str, ignore_list: list[str]) -> str:
     save_if_valid(current_heading, current_lines)
     return "\n\n".join(sections)
 
-def get_filtered_today_note() -> tuple[str, str]:
-    """フォルダ直下にある最新の YYYY-MM-DD.md を読み込み、前処理したテキストと日付を返す"""
+
+def get_target_notes(limit: int = 5) -> list[tuple[str, str]]:
+    """フォルダ直下にある最新 limit 件の YYYY-MM-DD.md を古い順で返す"""
     candidates = sorted(
         p for p in OBSIDIAN_DIR.glob("????-??-??.md")
         if p.is_file()
@@ -81,16 +84,21 @@ def get_filtered_today_note() -> tuple[str, str]:
     if not candidates:
         raise FileNotFoundError(f"未投稿のデイリーノートが見つかりません: {OBSIDIAN_DIR}")
 
-    latest_file = candidates[-1]
-    display_date = latest_file.stem.replace("-", "/")
+    results = []
+    for file_path in candidates[-limit:]:
+        display_date = file_path.stem.replace("-", "/")
+        raw_text = file_path.read_text(encoding="utf-8")
+        filtered_text = extract_valid_sections(raw_text, IGNORE_HEADINGS)
 
-    raw_text = latest_file.read_text(encoding="utf-8")
-    filtered_text = extract_valid_sections(raw_text, IGNORE_HEADINGS)
+        if not filtered_text:
+            print(f"[スキップ] 有効なセクションが空でした: {file_path.name}")
+            continue
 
-    if not filtered_text:
-        raise ValueError(f"有効なセクションが空でした: {latest_file.name}")
+        results.append((filtered_text, display_date))
 
-    return filtered_text, display_date
+    return results
+
+
 def summarize_for_discord(filtered_content: str, display_date: str) -> str:
     """Gemini APIでDiscord投稿用の学習まとめを生成する"""
     client = genai.Client(api_key=GEMINI_API_KEY)
@@ -110,14 +118,14 @@ def summarize_for_discord(filtered_content: str, display_date: str) -> str:
 {filtered_content}
 """
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=prompt,
     )
     return response.text.strip()
 
+
 def post_to_discord(message: str) -> None:
     """DiscordのWebhookにメッセージを送信する"""
-    # Discordの1メッセージ上限（2000文字）を超えた場合の安全対策
     if len(message) > 2000:
         message = message[:1990] + "\n…(省略)"
 
@@ -127,12 +135,22 @@ def post_to_discord(message: str) -> None:
     }
     res = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=10)
     res.raise_for_status()
-    print("Discordへの投稿が完了しました！")
+
 
 if __name__ == "__main__":
-    note_text, date_str = get_filtered_today_note()
-    summary = summarize_for_discord(note_text, date_str)
-    print("=== 生成されたまとめ ===")
-    print(summary)
-    print("========================")
-    post_to_discord(summary)
+    notes = get_target_notes(limit=5)
+    print(f"テスト対象: {len(notes)}件 -> {[d for _, d in notes]}")
+
+    for i, (note_text, date_str) in enumerate(notes):
+        print(f"\n--- {date_str} ---")
+        summary = summarize_for_discord(note_text, date_str)
+        print(summary)
+
+        post_to_discord(summary)
+        print(f"[投稿完了] {date_str}")
+
+        # 最後の1件以外はAPI制限対策で待機
+        if i < len(notes) - 1:
+            time.sleep(5)
+
+    print("\n5日分のテスト投稿が完了しました！")
