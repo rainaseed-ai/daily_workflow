@@ -1,0 +1,138 @@
+import os
+import re
+from datetime import datetime
+from pathlib import Path
+import requests
+from dotenv import load_dotenv
+from google import genai
+
+# .env から設定を読み込む
+load_dotenv()
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
+OBSIDIAN_DIR = Path(os.getenv("OBSIDIAN_DAILY_DIR", "./daily_notes"))
+
+# ★ 書いてあってもDiscordまとめには載せない見出し（絵文字なしで指定）
+IGNORE_HEADINGS = [
+    "明日やること",
+    "リンク群",
+]
+
+def remove_emojis(text: str) -> str:
+    """テキスト内のUnicode絵文字と異体字セレクタを除去する"""
+    emoji_pattern = re.compile(
+        "["
+        "\U0001F1E0-\U0001F1FF"
+        "\U0001F300-\U0001F5FF"
+        "\U0001F600-\U0001F64F"
+        "\U0001F680-\U0001F6FF"
+        "\U0001F700-\U0001F77F"
+        "\U0001F780-\U0001F7FF"
+        "\U0001F800-\U0001F8FF"
+        "\U0001F900-\U0001F9FF"
+        "\U0001FA00-\U0001FA6F"
+        "\U0001FA70-\U0001FAFF"
+        "\U00002600-\U000027BF"
+        "\uFE0F"
+        "]+",
+        flags=re.UNICODE,
+    )
+    return emoji_pattern.sub("", text)
+
+def extract_valid_sections(raw_text: str, ignore_list: list[str]) -> str:
+    """# （H1）ごとに分割し、絵文字除去・無視リスト・空欄除外を行う"""
+    clean_text = remove_emojis(raw_text)
+    sections = []
+    current_heading = None
+    current_lines = []
+
+    def save_if_valid(heading: str | None, lines: list[str]):
+        if not heading or heading in ignore_list:
+            return
+        meaningful_lines = [
+            line for line in lines
+            if re.sub(r"^[\s\-\*\[\]xX]+$", "", line) != ""
+        ]
+        if meaningful_lines:
+            body = "\n".join(line.rstrip() for line in lines).strip()
+            sections.append(f"# {heading}\n{body}")
+
+    for line in clean_text.splitlines():
+        if line.strip() == "---":
+            break
+        if line.startswith("# ") and not line.startswith("##"):
+            save_if_valid(current_heading, current_lines)
+            current_heading = line[2:].strip()
+            current_lines = []
+        else:
+            current_lines.append(line)
+
+    save_if_valid(current_heading, current_lines)
+    return "\n\n".join(sections)
+
+def get_filtered_today_note() -> tuple[str, str]:
+    """フォルダ直下にある最新の YYYY-MM-DD.md を読み込み、前処理したテキストと日付を返す"""
+    candidates = sorted(
+        p for p in OBSIDIAN_DIR.glob("????-??-??.md")
+        if p.is_file()
+    )
+
+    if not candidates:
+        raise FileNotFoundError(f"未投稿のデイリーノートが見つかりません: {OBSIDIAN_DIR}")
+
+    latest_file = candidates[-1]
+    display_date = latest_file.stem.replace("-", "/")
+
+    raw_text = latest_file.read_text(encoding="utf-8")
+    filtered_text = extract_valid_sections(raw_text, IGNORE_HEADINGS)
+
+    if not filtered_text:
+        raise ValueError(f"有効なセクションが空でした: {latest_file.name}")
+
+    return filtered_text, display_date
+def summarize_for_discord(filtered_content: str, display_date: str) -> str:
+    """Gemini APIでDiscord投稿用の学習まとめを生成する"""
+    client = genai.Client(api_key=GEMINI_API_KEY)
+
+    prompt = f"""
+以下のObsidianのデイリーメモをもとに、Discordに投稿する「振り返りまとめ」を作成してください。
+
+【出力ルール】
+- 挨拶や前置き（「はい、まとめました」など）は一切書かない
+- 絵文字や装飾記号は使わず、落ち着いたプレーンテキストで統一する
+- 入力に含まれる見出し項目だけを整理し、内容がない項目は作らない
+- トピックごとに小見出しをつけ、短い補足文と箇条書き（- ）を組み合わせて読みやすく構造化する
+- 1行目は「{display_date} 振り返り」から始める
+- 最後に「今日を一言で」という項目を作り、キャッチコピー1行と2〜3文の総評で締める
+
+【入力メモ】
+{filtered_content}
+"""
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+    )
+    return response.text.strip()
+
+def post_to_discord(message: str) -> None:
+    """DiscordのWebhookにメッセージを送信する"""
+    # Discordの1メッセージ上限（2000文字）を超えた場合の安全対策
+    if len(message) > 2000:
+        message = message[:1990] + "\n…(省略)"
+
+    payload = {
+        "username": "学習ログまとめBot",
+        "content": message,
+    }
+    res = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=10)
+    res.raise_for_status()
+    print("Discordへの投稿が完了しました！")
+
+if __name__ == "__main__":
+    note_text, date_str = get_filtered_today_note()
+    summary = summarize_for_discord(note_text, date_str)
+    print("=== 生成されたまとめ ===")
+    print(summary)
+    print("========================")
+    post_to_discord(summary)
