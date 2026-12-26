@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import time
 from pathlib import Path
 import requests
@@ -74,8 +75,8 @@ def extract_valid_sections(raw_text: str, ignore_list: list[str]) -> str:
     return "\n\n".join(sections)
 
 
-def get_target_notes(limit: int = 5) -> list[tuple[str, str]]:
-    """フォルダ直下にある最新 limit 件の YYYY-MM-DD.md を古い順で返す"""
+def get_target_notes() -> list[tuple[Path, str, str]]:
+    """フォルダ直下にある未投稿の YYYY-MM-DD.md を古い順で全件返す"""
     candidates = sorted(
         p for p in OBSIDIAN_DIR.glob("????-??-??.md")
         if p.is_file()
@@ -85,7 +86,7 @@ def get_target_notes(limit: int = 5) -> list[tuple[str, str]]:
         raise FileNotFoundError(f"未投稿のデイリーノートが見つかりません: {OBSIDIAN_DIR}")
 
     results = []
-    for file_path in candidates[-limit:]:
+    for file_path in candidates:
         display_date = file_path.stem.replace("-", "/")
         raw_text = file_path.read_text(encoding="utf-8")
         filtered_text = extract_valid_sections(raw_text, IGNORE_HEADINGS)
@@ -94,7 +95,7 @@ def get_target_notes(limit: int = 5) -> list[tuple[str, str]]:
             print(f"[スキップ] 有効なセクションが空でした: {file_path.name}")
             continue
 
-        results.append((filtered_text, display_date))
+        results.append((file_path, filtered_text, display_date))
 
     return results
 
@@ -104,15 +105,21 @@ def summarize_for_discord(filtered_content: str, display_date: str) -> str:
     client = genai.Client(api_key=GEMINI_API_KEY)
 
     prompt = f"""
-以下のObsidianのデイリーメモをもとに、Discordに投稿する「振り返りまとめ」を作成してください。
+以下のObsidianのデイリーメモをもとに、Discord投稿用の「振り返りまとめ」を作成してください。
 
 【出力ルール】
 - 挨拶や前置き（「はい、まとめました」など）は一切書かない
-- 絵文字や装飾記号は使わず、落ち着いたプレーンテキストで統一する
+- 事実ベースで誇張しないこと
+- 絵文字は使わず、落ち着いたトーンで統一すること
 - 入力に含まれる見出し項目だけを整理し、内容がない項目は作らない
-- トピックごとに小見出しをつけ、短い補足文と箇条書き（- ）を組み合わせて読みやすく構造化する
-- 1行目は「{display_date} 振り返り」から始める
-- 最後に「今日を一言で」という項目を作り、キャッチコピー1行と2〜3文の総評で締める
+- 冒頭は必ず「## {display_date} 振り返り」から始めること
+- 各トピックの見出しは必ず見出し2サイズ（## ）にし、短い補足文と箇条書き（- ）を組み合わせて読みやすく整理すること
+
+【最後の締め（必須）】
+出力の最後に、必ず以下の見出しを追加して、AIからの短いお返事を添えてください。
+## 今日をひとことで
+- その日のログに書かれた事実（頑張ったこと・気づき・節目など）を踏まえ、少し温かくねぎらう言葉を1〜2文で添えてください。
+- 大げさな表現や説教っぽさは避け、落ち着いた寄り添うトーンにしてください。
 
 【入力メモ】
 {filtered_content}
@@ -137,20 +144,32 @@ def post_to_discord(message: str) -> None:
     res.raise_for_status()
 
 
-if __name__ == "__main__":
-    notes = get_target_notes(limit=5)
-    print(f"テスト対象: {len(notes)}件 -> {[d for _, d in notes]}")
+def move_to_monthly_folder(file_path: Path) -> Path:
+    """投稿済みノートを YYYY_MM_daily_logs フォルダへ移動する"""
+    year, month, _ = file_path.stem.split("-")
+    dest_dir = OBSIDIAN_DIR / f"{year}_{month}_daily_logs"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / file_path.name
+    shutil.move(str(file_path), str(dest_path))
+    return dest_path
 
-    for i, (note_text, date_str) in enumerate(notes):
+
+if __name__ == "__main__":
+    notes = get_target_notes()
+    notes = notes[:10]  # まずは10件ずつ処理（残りは次回以降）
+    print(f"処理対象: {len(notes)}件 -> {[d for _, _, d in notes]}")
+
+    for i, (file_path, note_text, date_str) in enumerate(notes):
         print(f"\n--- {date_str} ---")
         summary = summarize_for_discord(note_text, date_str)
         print(summary)
 
         post_to_discord(summary)
-        print(f"[投稿完了] {date_str}")
+        moved_path = move_to_monthly_folder(file_path)
+        print(f"[投稿＆移動完了] {date_str} -> {moved_path.parent.name}/{moved_path.name}")
 
         # 最後の1件以外はAPI制限対策で待機
         if i < len(notes) - 1:
             time.sleep(5)
 
-    print("\n5日分のテスト投稿が完了しました！")
+    print("\n全件の処理が完了しました！")
