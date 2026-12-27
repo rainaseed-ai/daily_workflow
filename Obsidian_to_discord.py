@@ -3,6 +3,7 @@ import re
 import shutil
 import time
 from pathlib import Path
+from unittest import result
 import requests
 from dotenv import load_dotenv
 from google import genai
@@ -156,9 +157,10 @@ def move_to_monthly_folder(file_path: Path) -> Path:
 
 if __name__ == "__main__":
     notes = get_target_notes()
-    notes = notes[:10]  # まずは10件ずつ処理（残りは次回以降）
+    BATCH_SIZE = 10  # API制限・負荷対策のため1回あたり10件までreturn results[:BATCH_SIZE]処理  
+    notes = notes[:BATCH_SIZE]
     print(f"処理対象: {len(notes)}件 -> {[d for _, _, d in notes]}")
-
+    
     for i, (file_path, note_text, date_str) in enumerate(notes):
         print(f"\n--- {date_str} ---")
         summary = summarize_for_discord(note_text, date_str)
